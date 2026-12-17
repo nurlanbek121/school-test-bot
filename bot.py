@@ -1,3 +1,8 @@
+import os
+import asyncio
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+
 import asyncio
 import json
 import os
@@ -184,6 +189,26 @@ async def finish_test(callback: types.CallbackQuery, state: FSMContext):
 
 async def main():
     print("Бот ишке кирди...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+async def handle(request):
+    return web.Response(text="Бот иштеп жатат!")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get('/', handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+
+async def main():
+    # Веб-серверди жана ботту чогуу иштетүү
+    await start_web_server()
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
