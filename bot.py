@@ -22,12 +22,18 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
+# Тесттин жалпы убактысы (мүнөт менен)
+TEST_DURATION_MINUTES = 30
+
 if not BOT_TOKEN:
     print("Ката: BOT_TOKEN .env файлында табылган жок!")
     sys.exit(1)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+# Активдүү таймерлерди сактоо үчүн
+active_timers = {}
 
 def load_questions():
     try:
@@ -41,8 +47,30 @@ class TestState(StatesGroup):
     ready_to_start = State()
     answering = State()
 
+# Мугалим (Admin) жаңы JSON файл жөнөткөндө тестти жаңылоо
+@dp.message(F.document)
+async def handle_new_test_file(message: types.Message):
+    if not ADMIN_ID or str(message.from_user.id) != str(ADMIN_ID):
+        return
+
+    if not message.document.file_name.endswith(".json"):
+        await message.answer("⚠️ Сураныч, бир гана .json форматындагы файл жөнөтүңүз.")
+        return
+
+    file_id = message.document.file_id
+    file = await bot.get_file(file_id)
+    await bot.download_file(file.file_path, "questions.json")
+
+    questions = load_questions()
+    await message.answer(f"✅ Тест ийгиликтүү жаңыланды! Бардыгы {len(questions)} суроо жүктөлдү.")
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id
+    if user_id in active_timers:
+        active_timers[user_id].cancel()
+        del active_timers[user_id]
+
     await state.clear()
     await message.answer(
         "Саламатсызбы! Тест тапшыруу үчүн сураныч, аты-жөнүңүздү жана классыңызды жазыңыз.\n"
@@ -66,10 +94,33 @@ async def process_full_name(message: types.Message, state: FSMContext):
     )
     
     await message.answer(
-        f"Рахмат, {full_name}.\nБаары даяр болсо, төмөнкү баскычты басыңыз:",
+        f"Рахмат, {full_name}.\n"
+        f"Тестке жалпы {TEST_DURATION_MINUTES} мүнөт убакыт берилет.\n"
+        f"Баары даяр болсо, төмөнкү баскычты басыңыз:",
         reply_markup=keyboard
     )
     await state.set_state(TestState.ready_to_start)
+
+async def test_timer(user_id: int, chat_id: int, state: FSMContext):
+    try:
+        total_seconds = TEST_DURATION_MINUTES * 60
+        
+        # Эгер убакыт 5 мүнөттөн көп болсо, 5 мүнөт калганда эскертүү берүү
+        if total_seconds > 300:
+            await asyncio.sleep(total_seconds - 300)
+            current_state = await state.get_state()
+            if current_state == TestState.answering:
+                await bot.send_message(chat_id, "⚠️ Көңүл буруңуз! Тесттин бүтүшүнө 5 мүнөт калды!")
+            await asyncio.sleep(300)
+        else:
+            await asyncio.sleep(total_seconds)
+
+        # Убакыт бүткөндө тест дагы деле жүрүп жатса, автоматтык түрдө бүтүрүү
+        current_state = await state.get_state()
+        if current_state == TestState.answering:
+            await finish_test_logic(user_id, chat_id, state, is_timeout=True)
+    except asyncio.CancelledError:
+        pass
 
 @dp.message(TestState.ready_to_start, F.text == "🚀 Тестти баштоо")
 async def start_test(message: types.Message, state: FSMContext):
@@ -83,10 +134,19 @@ async def start_test(message: types.Message, state: FSMContext):
         questions=questions,
         current_index=0,
         score=0,
-        wrong_answers=[]
+        wrong_answers=[],
+        last_question_msg_id=None
     )
     
-    await message.answer("Тест башталды! Ийгилик!", reply_markup=types.ReplyKeyboardRemove())
+    await message.answer(
+        f"Тест башталды! Убакыт: {TEST_DURATION_MINUTES} мүнөт. Ийгилик!",
+        reply_markup=types.ReplyKeyboardRemove()
+    )
+    
+    user_id = message.from_user.id
+    task = asyncio.create_task(test_timer(user_id, message.chat.id, state))
+    active_timers[user_id] = task
+
     await send_question(message, state)
 
 async def send_question(message_or_callback, state: FSMContext):
@@ -105,10 +165,11 @@ async def send_question(message_or_callback, state: FSMContext):
     text = f"Суроо {index + 1} / {len(questions)}\n\n{q_data['question']}"
     
     if isinstance(message_or_callback, types.CallbackQuery):
-        await message_or_callback.message.edit_text(text, reply_markup=keyboard)
+        msg = await message_or_callback.message.edit_text(text, reply_markup=keyboard)
     else:
-        await message_or_callback.answer(text, reply_markup=keyboard)
-    
+        msg = await message_or_callback.answer(text, reply_markup=keyboard)
+        
+    await state.update_data(last_question_msg_id=msg.message_id)
     await state.set_state(TestState.answering)
 
 @dp.callback_query(TestState.answering, F.data.startswith("answer_"))
@@ -140,26 +201,43 @@ async def process_answer(callback: types.CallbackQuery, state: FSMContext):
     if index < len(questions):
         await send_question(callback, state)
     else:
-        await finish_test(callback, state)
+        await finish_test_logic(callback.from_user.id, callback.message.chat.id, state, callback=callback)
         
     await callback.answer()
 
-async def finish_test(callback: types.CallbackQuery, state: FSMContext):
+async def finish_test_logic(user_id: int, chat_id: int, state: FSMContext, callback: types.CallbackQuery = None, is_timeout: bool = False):
+    # Таймерди өчүрүү
+    if user_id in active_timers:
+        active_timers[user_id].cancel()
+        del active_timers[user_id]
+
     data = await state.get_data()
-    full_name = data["full_name"]
-    score = data["score"]
-    questions = data["questions"]
-    wrong_answers = data["wrong_answers"]
+    if not data:
+        return
+
+    full_name = data.get("full_name", "Белгисиз")
+    score = data.get("score", 0)
+    questions = data.get("questions", [])
+    wrong_answers = data.get("wrong_answers", [])
     total = len(questions)
     
-    result_text = (
-        f"Тест аяктады!\n\n"
-        f"Жыйынтык: {total} суроодон {score} туура таптыңыз."
-    )
-    await callback.message.edit_text(result_text)
+    header = "⏰ Убакыт бүттү! Тест автоматтык түрдө аяктады.\n\n" if is_timeout else "✅ Тест аяктады!\n\n"
+    result_text = f"{header}Жыйынтык: {total} суроодон {score} туура таптыңыз."
     
+    if callback:
+        await callback.message.edit_text(result_text)
+    else:
+        last_msg_id = data.get("last_question_msg_id")
+        if last_msg_id:
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=last_msg_id, reply_markup=None)
+            except Exception:
+                pass
+        await bot.send_message(chat_id=chat_id, text=result_text)
+    
+    status_note = " (Убакыт бүтүп калды)" if is_timeout else ""
     admin_report = (
-        f"Жаңы тест жыйынтыгы!\n\n"
+        f"Жаңы тест жыйынтыгы!{status_note}\n\n"
         f"Аты-жөнү, классы: {full_name}\n"
         f"Топтогон баллы: {score} / {total}\n"
     )
@@ -177,7 +255,9 @@ async def finish_test(callback: types.CallbackQuery, state: FSMContext):
         
     if ADMIN_ID:
         try:
-            await bot.send_message(chat_id=int(ADMIN_ID), text=admin_report)
+            # Билдирүү өтө узун болсо, 4000 символдон бөлүп жиберүү
+            for i in range(0, len(admin_report), 4000):
+                await bot.send_message(chat_id=int(ADMIN_ID), text=admin_report[i:i+4000])
         except Exception as e:
             print(f"Мугалимге билдирүү жиберүүдө ката кетти: {e}")
             
